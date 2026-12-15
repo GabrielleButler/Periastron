@@ -1,2 +1,3 @@
 *.csv*
 stars.json
+.DS_Store
