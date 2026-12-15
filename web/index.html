@@ -1,0 +1,258 @@
+<!doctype html>
+<!-- Tells the browser this is a modern HTML page. -->
+<meta charset="utf-8"> <!-- standard text encoding -->
+<meta name="viewport" content="width=device-width, initial-scale=1"> <!-- sizes the page correctly on phones -->
+<title>Periastron</title> <!-- the browser tab name -->
+<style>
+  /* Fill the window, remove margins and scrollbars, dark blue background, light text */
+  html,body{margin:0;height:100%;overflow:hidden;background:#050914;color:#e8eefc;font:15px system-ui,sans-serif}
+  /* Pin the input box to the bottom-left corner */
+  form{position:fixed;left:16px;right:16px;bottom:16px;max-width:420px}
+  /* Style the text box */
+  input{box-sizing:border-box;width:100%;padding:12px;background:#0d1730;color:inherit;border:1px solid #4a6095;border-radius:6px;font:inherit}
+  /* Remove extra spacing on the status message */
+  p{margin:0 0 8px}
+  /* A small gold circle that marks your target star (hidden until needed) */
+  #ring{position:fixed;width:28px;height:28px;margin:-15px;border:1px solid #ffd27a;border-radius:50%;display:none}
+</style>
+
+<!-- The gold target circle. JavaScript moves it over the star you flew to. -->
+<div id="ring"></div>
+<!-- Top-left info panel. pre-line keeps line breaks; pointer-events:none lets mouse clicks pass through it. -->
+<div id="info" style="position:fixed;top:16px;left:16px;white-space:pre-line;pointer-events:none"></div>
+<!-- Status message plus the text input. aria-live makes screen readers announce message changes. -->
+<form><p id="msg" aria-live="polite">Loading stars…</p>
+<input aria-label="Star name or coordinates" placeholder="Vega, or RA Dec distance: 6.75 -16.7 8.6"></form>
+
+<!-- When the code says `import ... from "three"`, fetch three.js (version 0.160.0) from this CDN.
+     This is why the page needs an internet connection. -->
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+
+<!-- type="module" allows `import` and top-level `await` -->
+<script type="module">
+import * as THREE from "three"; // load the three.js library
+
+const LY = 3.26156; // light-years per parsec (HYG gives distances in parsecs; we display light-years)
+
+// Grab the two page elements the code needs to change
+const msg = document.querySelector("#msg"), ring = document.querySelector("#ring");
+
+// Convert HYG coordinates to three.js coordinates.
+// HYG's z axis points to the north celestial pole, but three.js treats y as "up",
+// so (x, y, z) becomes (x, z, -y).
+const toScene = (x, y, z) => new THREE.Vector3(x, z, -y);
+
+// ---------- Renderer, scene, camera ----------
+
+const renderer = new THREE.WebGLRenderer({antialias: true}); // the drawing engine
+document.body.prepend(renderer.domElement);                  // put its canvas on the page
+const scene = new THREE.Scene();                             // container for everything we draw
+// 65 degree field of view, placeholder aspect ratio (fixed in resize), nearest 0.01, farthest 200000
+const camera = new THREE.PerspectiveCamera(65, 1, 0.01, 200000);
+
+// Fit the canvas and camera to the window
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize); resize(); // run on every window resize, and once right now
+
+// ---------- State ----------
+
+let stars = [];        // the star list loaded from stars.json
+let flight = null;     // the current camera animation, or null when idle
+let target = null;     // the point we're flying to (used for zoom and the gold ring)
+let canZoom = false;   // scrolling only zooms after you've flown to something
+
+// The Sun isn't in the filtered star list, so we make a record for it
+const SUN = {proper: "Sun", absmag: 4.85, ci: 0.656, spect: "G2V"};
+const info = document.querySelector("#info"); // the top-left text panel
+
+// A sphere (radius 1, scaled later) that acts as the close-up star model. Hidden until a star is chosen.
+const ball = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.MeshBasicMaterial());
+ball.visible = false; scene.add(ball);
+
+// ---------- Info panel and close-up sphere ----------
+
+// Fill the info panel and place the sphere at the star's position
+function describe(s, point) {
+  ball.visible = !!s; info.textContent = ""; // show the sphere only if a star was given; clear old text
+  if (!s) return;                            // coordinates-only trips have no star to describe
+
+  // Build a list of text lines: name, spectral type (if known), absolute magnitude
+  const lines = [s.proper || s.bf || "HIP " + s.hip];
+  if (s.spect) lines.push(`Spectral type ${s.spect}`);
+  lines.push(`Absolute magnitude ${s.absmag.toFixed(2)}`);
+
+  let radius = 1; // default size if we can't estimate it
+  if (s.ci != null) { // only possible when the star has a B-V color index
+    // Temperature in kelvin from B-V color (Ballesteros formula)
+    const T = 4600 * (1/(0.92*s.ci + 1.7) + 1/(0.92*s.ci + 0.62));
+    // Luminosity compared to the Sun, from absolute magnitude (the Sun's is about 4.83)
+    const L = 10 ** ((4.83 - s.absmag) / 2.5);
+    // Radius from luminosity and temperature (Stefan-Boltzmann law), in solar radii
+    radius = Math.sqrt(L) * (5772 / T) ** 2;
+    lines.push(`Temperature about ${Math.round(T/100)*100} K`,
+      `Visual luminosity ${L.toPrecision(2)} × Sun`, `Radius roughly ${radius.toPrecision(2)} × Sun`);
+  }
+  info.textContent = lines.join("\n") + "\nModel size is not to scale";
+
+  ball.position.copy(point); // move the sphere onto the star
+  // Scale by the cube root of the radius, clamped to a small range (so giants don't swallow the view)
+  ball.scale.setScalar(THREE.MathUtils.clamp(0.02 * Math.cbrt(radius), 0.01, 0.06));
+  // Tint the sphere with the star's color
+  ball.material.color.setRGB(...color(s.ci), THREE.SRGBColorSpace);
+}
+
+// ---------- Mouse wheel zoom ----------
+
+renderer.domElement.addEventListener("wheel", e => {
+  e.preventDefault();                 // stop the page itself from scrolling
+  if (!canZoom || flight) return;     // ignore the wheel until you've arrived somewhere
+  const offset = camera.position.clone().sub(target); // where the camera sits relative to the target
+  // Multiply the distance by an exponential of the scroll amount, kept between 0.15 and 50.
+  // Scroll down moves away, scroll up moves closer.
+  const d = THREE.MathUtils.clamp(offset.length() * Math.exp(e.deltaY * 0.001), 0.15, 50);
+  camera.position.copy(target).add(offset.setLength(d));
+}, {passive: false}); // passive:false is required so preventDefault works
+
+// ---------- Star color ----------
+
+// Rough RGB color from the B-V color index (low = blue-white, high = orange-red)
+function color(ci) {
+  if (ci == null) return [1, 1, 1];            // no data: white
+  if (ci < 0) return [0.65, 0.75, 1];          // hot, blue-white
+  if (ci < 0.5) return [0.92, 0.94, 1];        // white
+  if (ci < 1) return [1, 0.92, 0.72];          // yellow
+  return [1, 0.72, 0.48];                      // orange
+}
+
+// ---------- Load stars.json and draw every star ----------
+
+try {
+  stars = await (await fetch("stars.json")).json(); // download the file and parse it
+
+  // One BufferGeometry holds three arrays, with one entry per star
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(
+    stars.flatMap(s => toScene(s.x, s.y, s.z).toArray()), 3)); // x, y, z for each star
+  geo.setAttribute("tint", new THREE.Float32BufferAttribute(stars.flatMap(s => color(s.ci)), 3)); // r, g, b
+  geo.setAttribute("absmag", new THREE.Float32BufferAttribute(stars.map(s => s.absmag), 1));      // brightness
+
+  // Points draws each star as a dot. The shader is a tiny program that runs on the graphics card.
+  // Brightness is recomputed from the camera's distance, so stars grow as you approach.
+  scene.add(new THREE.Points(geo, new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    // Vertex shader: runs once per star
+    vertexShader: `attribute vec3 tint; attribute float absmag; varying vec3 c; varying float a;
+      void main(){
+        vec4 mv = modelViewMatrix * vec4(position,1.0);
+        // Apparent magnitude from absolute magnitude and distance from the camera
+        float m = absmag + 5.0*log(max(length(mv.xyz),0.01)/10.0)/log(10.0);
+        // Brighter stars (lower magnitude) get bigger dots
+        gl_PointSize = clamp(7.0 - m, 1.5, 14.0) * ${Math.min(devicePixelRatio, 2).toFixed(1)};
+        // Brighter stars are also more opaque
+        a = clamp((8.0 - m)/5.0, 0.15, 1.0); c = tint;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    // Fragment shader: runs once per pixel of each dot
+    fragmentShader: `varying vec3 c; varying float a;
+      void main(){ float r = length(gl_PointCoord - 0.5);
+        // Throw away pixels outside a circle, and fade the edge so dots look soft and round
+        if (r > 0.5) discard; gl_FragColor = vec4(c, a*smoothstep(0.5,0.2,r)); }`
+  })));
+
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); // sharp on high-resolution screens
+  msg.textContent = "Enter a star name, or RA (hours), Dec (degrees), distance (light-years).";
+} catch {
+  // Runs if stars.json is missing or broken
+  msg.textContent = "Couldn’t load stars.json. Run make_stars.py, then serve this folder.";
+}
+
+// ---------- Fly the camera to a point ----------
+
+// point: where to go. label: text for the status line.
+// lookOnly: turn toward the point without moving. star: the star record for the info panel (or null).
+function flyTo(point, label, lookOnly = false, star = null) {
+  canZoom = !lookOnly; describe(star, point); // allow zoom after real trips; update the panel
+
+  // Direction from the camera to the target (if we're already there, just face forward)
+  const dir = point.clone().sub(camera.position);
+  if (dir.length() < 1e-6) dir.set(0, 0, -1);
+  dir.normalize();
+
+  // Stop half a unit short of the star, or stay put when only turning
+  const end = lookOnly ? camera.position.clone() : point.clone().addScaledVector(dir, -0.5);
+
+  // The rotation that points the camera along that direction
+  const q = new THREE.Quaternion().setFromRotationMatrix(
+    new THREE.Matrix4().lookAt(camera.position, camera.position.clone().add(dir), camera.up));
+
+  // If the person prefers reduced motion, make the flight instant (1 ms) instead of 3.5 seconds
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Save the start and end positions and rotations; the animation loop does the actual movement
+  flight = {t0: performance.now(), ms: still ? 1 : 3500,
+    p0: camera.position.clone(), p1: end, q0: camera.quaternion.clone(), q1: q};
+  target = point;        // remember the target for zoom and the gold ring
+  msg.textContent = label;
+}
+
+// ---------- Handle what the person types ----------
+
+document.querySelector("form").addEventListener("submit", e => {
+  e.preventDefault(); // stop the page from reloading on Enter
+  const text = e.target.querySelector("input").value.trim().toLowerCase();
+  if (!text) return;
+
+  // "sun" or "home" flies back to the origin
+  if (text === "sun" || text === "home") return flyTo(new THREE.Vector3(), "Sun", false, SUN);
+
+  // Try to read the text as numbers: "RA Dec" or "RA Dec distance"
+  const n = text.split(/[\s,]+/).map(Number);
+  if ((n.length === 2 || n.length === 3) && n.every(Number.isFinite)) {
+    const [ra, dec, ly] = n; // ra in hours, dec in degrees, ly in light-years (may be missing)
+    if (ra < 0 || ra >= 24 || Math.abs(dec) > 90 || ly < 0)
+      return msg.textContent = "RA must be 0–24 h, Dec −90 to 90°, distance positive.";
+    // Convert RA (hours) and Dec (degrees) to radians, and distance to parsecs
+    // (with no distance, use a far-off distance of 1000 just to get a direction)
+    const a = ra * Math.PI / 12, d = dec * Math.PI / 180, r = ly === undefined ? 1000 : ly / LY;
+    // Spherical to x, y, z, then into three.js coordinates
+    const p = toScene(r*Math.cos(d)*Math.cos(a), r*Math.cos(d)*Math.sin(a), r*Math.sin(d));
+    // Without a distance, just turn toward that direction on the sky
+    if (ly === undefined) return flyTo(p.add(camera.position), `Looking at RA ${ra} h, Dec ${dec}°`, true);
+    return flyTo(p, `RA ${ra} h, Dec ${dec}°, ${ly} ly from the Sun`);
+  }
+
+  // Otherwise treat the text as a name: proper name, Bayer-Flamsteed designation, or "hip <number>"
+  const s = stars.find(s => [s.proper, s.bf, "hip " + s.hip].some(v => v?.toLowerCase().trim() === text));
+  if (!s) return msg.textContent = `No star called “${text}”. Try Sirius, Vega or HIP 32349.`;
+  const p = toScene(s.x, s.y, s.z);
+  // p.length() is the distance from the Sun in parsecs; multiply by LY for light-years
+  flyTo(p, `${s.proper || s.bf || "HIP " + s.hip}, ${(p.length()*LY).toFixed(1)} ly from the Sun`, false, s);
+});
+
+// ---------- Animation loop (runs every frame) ----------
+
+renderer.setAnimationLoop(now => {
+  if (flight) {
+    // Progress k runs from 0 to 1; ease applies a smooth ease-in-out curve
+    const k = Math.min(Math.max((now - flight.t0) / flight.ms, 0), 1), ease = k*k*(3 - 2*k);
+    camera.position.lerpVectors(flight.p0, flight.p1, ease); // slide between start and end
+    // Rotation finishes in the first half (ease*2), so the camera turns first, then travels
+    camera.quaternion.slerpQuaternions(flight.q0, flight.q1, Math.min(ease*2, 1));
+    if (k === 1) flight = null; // arrived
+  }
+  renderer.render(scene, camera); // draw the frame
+
+  // Project the target into screen coordinates and check whether it's in view
+  const v = target?.clone().project(camera);
+  const show = v && v.z < 1 && Math.abs(v.x) < 1 && Math.abs(v.y) < 1;
+  ring.style.display = show ? "block" : "none"; // show the gold ring only when the target is on screen
+  if (show) {
+    ring.style.left = (v.x + 1) / 2 * innerWidth + "px";  // convert from -1..1 to pixels
+    ring.style.top = (1 - v.y) / 2 * innerHeight + "px";
+  }
+});
+</script>
